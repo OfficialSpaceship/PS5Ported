@@ -1,0 +1,113 @@
+--- a/glamor/glamor_egl.h
++++ b/glamor/glamor_egl.h
+@@ -81,6 +81,8 @@
+  */
+ Bool glamor_egl_init_internal(const glamor_egl_conf_t* glamor_egl_conf, int *caps);
+ 
++Bool glamor_egl_init_external(ScreenPtr screen, EGLDisplay display, EGLContext context);
++
+ /*
+  * Create an EGLDisplay from a native display type. This is a little quirky
+  * for a few reasons.
+--- a/glamor/glamor_egl.c
++++ b/glamor/glamor_egl.c
+@@ -3059,3 +3059,75 @@
+                        renderer);
+     return TRUE;
+ }
++
++static void
++glamor_egl_external_post_close(CallbackListPtr *pcbl, ScreenPtr screen, void *unused)
++{
++    glamor_egl_priv_t *priv = glamor_egl_get_screen_private(screen);
++    if (priv->fd >= 0)
++        close(priv->fd);
++    free(priv->device_path);
++    priv->device_path = NULL;
++    priv->fd = -1;
++    dixScreenUnhookPixmapDestroy(screen, glamor_egl_pixmap_destroy);
++    dixScreenUnhookPostClose(screen, glamor_egl_external_post_close);
++}
++
++Bool
++glamor_egl_init_external(ScreenPtr screen, EGLDisplay display, EGLContext context)
++{
++    glamor_egl_conf_t conf = {
++        .screen = screen, .fd = -1, .gbm_forbidden = TRUE,
++        .direct_dri3_only = TRUE, .partial_dri_allowed = TRUE,
++    };
++    int screen_idx = -1;
++    glamor_egl_priv_t *priv = glamor_egl_priv_from_conf(&conf, &screen_idx);
++    if (!priv)
++        return FALSE;
++    priv->display = display;
++    priv->context = context;
++    priv->fd = -1;
++
++#if defined(DRI3) && defined(WITH_LIBDRM) && defined(EGL_EXT_device_query)
++    EGLAttrib device_attrib = 0;
++    if (epoxy_has_egl_extension(EGL_NO_DISPLAY, "EGL_EXT_device_query") &&
++        eglQueryDisplayAttribEXT(display, EGL_DEVICE_EXT, &device_attrib)) {
++        EGLDeviceEXT device = (EGLDeviceEXT)device_attrib;
++        const char *extensions = eglQueryDeviceStringEXT(device, EGL_EXTENSIONS);
++        const char *path = NULL;
++#ifdef EGL_EXT_device_drm_render_node
++        if (epoxy_extension_in_string(extensions, "EGL_EXT_device_drm_render_node"))
++            path = eglQueryDeviceStringEXT(device, EGL_DRM_RENDER_NODE_FILE_EXT);
++#endif
++        if (path)
++            priv->fd = open(path, O_RDWR | O_CLOEXEC);
++        if (priv->fd < 0 && epoxy_extension_in_string(extensions, "EGL_EXT_device_drm")) {
++            int card_fd = glamor_egl_device_get_fd(device);
++            if (card_fd >= 0) {
++                priv->fd = glamor_egl_render_node_from_fd(card_fd);
++                close(card_fd);
++            }
++        }
++    }
++#endif
++    dixScreenHookPixmapDestroy(screen, glamor_egl_pixmap_destroy);
++    dixScreenHookPostClose(screen, glamor_egl_external_post_close);
++    if (!glamor_egl_check_renderer(priv, EGL_PLATFORM_X11_KHR, &conf, screen_idx))
++        return FALSE;
++    int caps = 0;
++    if (!glamor_egl_probe_dri3(priv, &caps, &conf, screen_idx))
++        return FALSE;
++    if (!(caps & GLAMOR_EGL_CAP_DRI3_IMPORT))
++        return FALSE;
++#if defined(DRI3) && defined(WITH_LIBDRM)
++    priv->device_path = drmGetRenderDeviceNameFromFd(priv->fd);
++    if (!priv->device_path || !dri3_screen_init(screen, &priv->dri3_info))
++        return FALSE;
++    glamor_enable_dri3(screen);
++    GLAMOR_LOG_MESSAGE(screen_idx, X_INFO, "Nested DRI3 imports enabled on %s\n",
++                       (const char *)glGetString(GL_RENDERER));
++    return TRUE;
++#else
++    return FALSE;
++#endif
++}
+--- a/hw/kdrive/ephyr/ephyr_glamor.c
++++ b/hw/kdrive/ephyr/ephyr_glamor.c
+@@ -103,11 +103,12 @@
+     EphyrScrPriv *scrpriv = kd_screen->driver;
+     struct ephyr_glamor *ephyr_glamor = scrpriv->glamor;
+ 
+-    glamor_enable_dri3(screen);
+     glamor_ctx->display = ephyr_glamor->dpy;
+     glamor_ctx->ctx = ephyr_glamor->ctx;
+     glamor_ctx->surface = ephyr_glamor->egl_win;
+     glamor_ctx->make_current = glamor_egl_make_current;
++    if (!glamor_egl_init_external(screen, ephyr_glamor->dpy, ephyr_glamor->ctx))
++        FatalError("Nested GPU buffer sharing is unavailable; use the compatibility display\n");
+ }
+ 
+ static GLuint
+@@ -377,6 +378,7 @@
+     glamor->ctx = ctx;
+     glamor->win = win;
+     glamor->egl_win = egl_win;
++    eglSwapInterval(glamor->dpy, 0);
+     ephyr_glamor_setup_texturing_shader(glamor);
+ 
+     glGenVertexArrays(1, &glamor->vao);
