@@ -8,3 +8,8 @@ This supports all PS5 games that have been dumped to PC already, zero emulation 
 # Release Status
 
 This is currently not released yet, so dont ask about the app nor the OS.
+
+
+# Minor notice:
+
+This project will release on New Years Eve, UTC+1!
